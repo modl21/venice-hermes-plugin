@@ -1,11 +1,27 @@
 name: venice
 kind: model-provider
 version: 1.2.0
-description: Venice AI — Privacy-first, OpenAI-compatible inference
+description: Venice AI — Privacy-first, OpenAI-compatible inference (with client-side E2EE for e2ee-* models)
 author: Venice AI
 requires_hermes: ">=0.22.6"
+config_keys:
+  - providers.venice.e2ee
 requires_env:
   - name: VENICE_API_KEY
     description: Venice API key
     url: https://venice.ai/settings/api
     secret: true
+config_schema:
+  mode:
+    type: str
+    default: auto
+    choices:
+      - auto
+      - tee-only
+    label: E2EE mode
+    description: "auto (default) enables full client-side E2EE for e2ee-* models; tee-only intentionally sends plaintext to the TEE without client-side encryption."
+  attestation_ttl_seconds:
+    type: float
+    default: 300.0
+    label: TEE attestation cache TTL (seconds)
+    description: "How long to cache a verified GET /tee/attestation result per (base_url, model). Set to 0 to verify on every request."

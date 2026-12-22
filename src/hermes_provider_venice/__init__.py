@@ -38,6 +38,32 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
+from ._e2ee import (
+    HEADER_CLIENT_PUB_KEY,
+    HEADER_MODEL_PUB_KEY,
+    HEADER_SIGNING_ALGO,
+    SIGNING_ALGO,
+    AttestationResult,
+    VeniceE2EEAttestationError,
+    VeniceE2EEDecryptionError,
+    VeniceE2EEError,
+    VeniceE2EEUnsupportedFeatureError,
+    build_e2ee_transport,
+    clear_attestation_cache,
+    decrypt_message,
+    encrypt_message,
+    encrypt_messages_for_e2ee,
+    fetch_and_verify_attestation,
+    generate_ephemeral_keypair,
+    is_e2ee_model,
+    is_tee_only_plaintext,
+    is_valid_encrypted_hex,
+    load_e2ee_config,
+    normalize_uncompressed_pubkey,
+    validate_e2ee_payload,
+    verify_attestation_payload,
+)
+
 __version__ = "1.2.0"
 
 logger = logging.getLogger(__name__)
@@ -361,6 +387,12 @@ def _model_capabilities(
         }
         if _is_positive_int(metadata.get("context_length")):
             entry["context_window"] = metadata["context_length"]
+        # E2EE text models do not support tool calling or vision in full E2EE
+        # mode; override any upstream flags when full E2EE is active so Hermes
+        # does not offer tools or vision to them.
+        if is_e2ee_model(model_id, metadata) and not is_tee_only_plaintext():
+            entry["supports_tools"] = False
+            entry["supports_vision"] = False
         if entry:
             result[model_id] = entry
     return result
@@ -690,6 +722,7 @@ else:
                 for model_id, metadata in models.items()
                 if metadata.get("capabilities", {}).get("supportsFunctionCalling")
                 is True
+                or is_e2ee_model(model_id, metadata)
             ]
             if not tool_models:
                 with _cache_lock:
@@ -744,12 +777,134 @@ else:
                 pricing_version="venice-models-api",
             )
 
+        def create_client(self, **client_kwargs: Any) -> Any | None:
+            """Return an ``openai.OpenAI`` client with the Venice E2EE transport.
+
+            Non-E2EE models pass straight through to the underlying keepalive
+            HTTP transport with zero overhead. ``e2ee-*`` models (and models
+            marked ``supportsE2EE`` in the cached catalog) automatically run
+            TEE attestation, per-request ephemeral secp256k1 key exchange,
+            prompt encryption, and response/stream decryption unless the user
+            explicitly configured ``providers.venice.e2ee.mode: tee-only``.
+            """
+            if client_kwargs.get("auxiliary_chain"):
+                return None
+
+            try:
+                import httpx
+                from openai import OpenAI
+            except ImportError:
+                return None
+
+            kwargs = dict(client_kwargs)
+            kwargs.pop("auxiliary_chain", None)
+            base_url = self._base(str(kwargs.get("base_url") or ""))
+            if base_url and not kwargs.get("base_url"):
+                kwargs["base_url"] = base_url
+            api_key = str(kwargs.get("api_key") or "").strip() or self._api_key()
+            if api_key and not kwargs.get("api_key"):
+                kwargs["api_key"] = api_key
+
+            ssl_ca_cert = kwargs.pop("ssl_ca_cert", None)
+            ssl_verify_cfg = kwargs.pop("ssl_verify", None)
+
+            default_timeout = httpx.Timeout(
+                connect=15.0, read=None, write=15.0, pool=10.0
+            )
+            existing_http_client = kwargs.get("http_client")
+
+            class _ClientDelegatingTransport(httpx.BaseTransport):
+                """Delegate to an ``httpx.Client`` so proxy mounts and lifecycle stay intact."""
+
+                def __init__(self, inner_client: httpx.Client) -> None:
+                    self._client = inner_client
+
+                def handle_request(self, request: httpx.Request) -> httpx.Response:
+                    transport = self._client._transport_for_url(request.url)
+                    return transport.handle_request(request)
+
+                def close(self) -> None:
+                    self._client.close()
+
+            if existing_http_client is not None:
+                if hasattr(existing_http_client, "_transport_for_url"):
+                    inner_transport: Any = _ClientDelegatingTransport(
+                        existing_http_client
+                    )
+                else:
+                    inner_transport = getattr(existing_http_client, "_transport", None)
+                    if inner_transport is None:
+                        inner_transport = httpx.HTTPTransport()
+                client_timeout = getattr(
+                    existing_http_client, "timeout", default_timeout
+                )
+            else:
+                verify: Any = True
+                try:
+                    from agent.ssl_verify import resolve_httpx_verify
+
+                    verify = resolve_httpx_verify(
+                        ca_bundle=ssl_ca_cert,
+                        ssl_verify=ssl_verify_cfg,
+                        base_url=base_url,
+                    )
+                except Exception:
+                    if ssl_verify_cfg is False:
+                        verify = False
+                    elif isinstance(ssl_ca_cert, str) and ssl_ca_cert:
+                        verify = ssl_ca_cert
+
+                inner_client: httpx.Client | None = None
+                try:
+                    from agent.process_bootstrap import build_keepalive_http_client
+
+                    try:
+                        inner_client = build_keepalive_http_client(
+                            base_url, verify=verify
+                        )
+                    except TypeError:
+                        inner_client = build_keepalive_http_client(base_url)
+                except Exception:
+                    inner_client = None
+
+                if inner_client is None:
+                    # Construct a normal httpx.Client(verify=verify) so httpx
+                    # resolves environment proxy mounts (HTTP_PROXY/HTTPS_PROXY).
+                    inner_client = httpx.Client(verify=verify, timeout=default_timeout)
+
+                if hasattr(inner_client, "_transport_for_url"):
+                    inner_transport = _ClientDelegatingTransport(inner_client)
+                else:
+                    inner_transport = getattr(
+                        inner_client, "_transport", None
+                    ) or httpx.HTTPTransport(verify=verify)
+                client_timeout = getattr(inner_client, "timeout", default_timeout)
+
+            e2ee_transport = build_e2ee_transport(
+                base_url=base_url,
+                api_key=api_key,
+                open_url=_open_catalog_request,
+                inner_transport=inner_transport,
+                default_headers=self.default_headers,
+                user_agent=_CATALOG_USER_AGENT,
+                is_e2ee_fn=lambda m: is_e2ee_model(
+                    m, _lookup(self._cached_catalog(base_url), m)
+                ),
+            )
+            kwargs["http_client"] = httpx.Client(
+                transport=e2ee_transport,
+                timeout=client_timeout,
+            )
+
+            return OpenAI(**kwargs)
+
         def invalidate_catalog_cache(self) -> None:
-            """Drop cached catalogs so the next lookup fetches a fresh one."""
+            """Drop cached catalogs and TEE attestations so the next lookup fetches fresh data."""
             with _cache_lock:
                 _catalogs.clear()
                 _failures.clear()
                 _empty_tool_warnings.clear()
+            clear_attestation_cache()
 
     venice = VeniceProfile(
         name="venice",
@@ -761,6 +916,9 @@ else:
         base_url="https://api.venice.ai/api/v1",
         models_url="https://api.venice.ai/api/v1/models?type=text",
         auth_type="api_key",
+        # E2EE-capable models must never fall back to the standard plaintext
+        # client if constructing the encrypting transport fails.
+        strict_client=True,
         # Cheap tool-capable default for compression / titles / vision-aux.
         # Catalog refreshed 2026-12-02 from GET /models?type=text.
         default_aux_model="deepseek-v4-flash",
@@ -811,4 +969,31 @@ def register(_context: object | None = None) -> None:
     register_provider(venice)
 
 
-__all__ = ("__version__", "register", "venice")
+__all__ = (
+    "HEADER_CLIENT_PUB_KEY",
+    "HEADER_MODEL_PUB_KEY",
+    "HEADER_SIGNING_ALGO",
+    "SIGNING_ALGO",
+    "AttestationResult",
+    "VeniceE2EEAttestationError",
+    "VeniceE2EEDecryptionError",
+    "VeniceE2EEError",
+    "VeniceE2EEUnsupportedFeatureError",
+    "__version__",
+    "build_e2ee_transport",
+    "clear_attestation_cache",
+    "decrypt_message",
+    "encrypt_message",
+    "encrypt_messages_for_e2ee",
+    "fetch_and_verify_attestation",
+    "generate_ephemeral_keypair",
+    "is_e2ee_model",
+    "is_tee_only_plaintext",
+    "is_valid_encrypted_hex",
+    "load_e2ee_config",
+    "normalize_uncompressed_pubkey",
+    "register",
+    "validate_e2ee_payload",
+    "venice",
+    "verify_attestation_payload",
+)

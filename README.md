@@ -98,6 +98,21 @@ Full catalog: `https://api.venice.ai/api/v1/models?type=text` or [https://docs.v
 - Uses a model's extended long-context prices for the whole request when the prompt is larger than the model's threshold, as Venice's API spec describes
 - Gives Hermes each model's tool, vision and reasoning support, which feeds the model picker's badges and image routing
 - Maps Hermes reasoning controls to Venice's recommended disable and model-supported effort parameters, clamping unsupported effort levels and omitting effort entirely for models that reason with a fixed budget
+- Automatically detects `e2ee-*` models (and catalog `supportsE2EE` models) and runs full client-side E2EE via `ProviderProfile.create_client()`: verifies `GET /tee/attestation` (32-byte nonce, `verified: true`, model match, TDX debug-bit check), generates a fresh per-request ephemeral secp256k1 keypair, encrypts `user`/`system`/`developer` prompts (ECDH → HKDF-SHA256 → AES-256-GCM), sends `X-Venice-TEE-Client-Pub-Key` / `X-Venice-TEE-Model-Pub-Key` / `X-Venice-TEE-Signing-Algo: ecdsa`, and decrypts both non-streaming and SSE streaming responses
+
+### E2EE limitations & TEE-only plaintext opt-in
+
+Venice E2EE models are text-only and do not support tool/function calling, Venice web search/scraping, or image/file/audio attachments. The plugin explicitly rejects requests with those features (`VeniceE2EEUnsupportedFeatureError`) rather than silently falling back to plaintext. Because E2EE intercepts HTTP traffic through `ProviderProfile.create_client()`, it requires Hermes's default in-process plugin mode (`plugins.isolation: in_process`).
+
+To intentionally use an `e2ee-*` model in TEE-only plaintext mode, configure `~/.hermes/config.yaml`:
+
+```yaml
+providers:
+  venice:
+    e2ee:
+      mode: tee-only  # default: auto
+      # attestation_ttl_seconds: 300  # set 0 to verify attestation on every request
+```
 
 Everything goes through Hermes's documented provider hooks; the plugin doesn't patch Hermes. Hermes has no provider hook yet for the model picker's price column or for the confirmation it shows before switching to an expensive model, so neither uses Venice prices.
 
@@ -158,7 +173,7 @@ See [`src/hermes_venice_search/README.md`](src/hermes_venice_search/README.md) f
 
 ## Privacy and network access
 
-- Hermes sends your prompts, tool definitions, tool results and `VENICE_API_KEY` to `api.venice.ai`, or to `VENICE_BASE_URL` if you set it.
+- Hermes sends your prompts, tool definitions, tool results and `VENICE_API_KEY` to `api.venice.ai`, or to `VENICE_BASE_URL` if you set it. For `e2ee-*` models in default `auto` mode, `user`/`system`/`developer` prompts are encrypted client-side before leaving Hermes, and the plugin calls `GET /tee/attestation` (cached in memory for 5 minutes by default, HTTPS/loopback only) to verify the enclave and obtain its secp256k1 public key.
 - Venice's catalog marks each model as `private` or `anonymized`. Venice passes requests for anonymized models, such as the Claude, GPT and Gemini models, on to the company that serves them. See the [Venice documentation](https://docs.venice.ai) for details.
 - The chat plugin downloads Venice's model catalog (`GET /models?type=text`) with your key when Hermes lists models or looks up a context window. It also downloads it when Hermes sends a request and the cached copy is missing or more than five minutes old; that download runs on a short-lived background thread so the request doesn't wait.
 - The media plugin (`venice-media`) sends image/video prompts, optional source/reference images, and `VENICE_API_KEY` to `api.venice.ai` (or `VENICE_BASE_URL`), spends Venice credits per generation/edit/upscale/video job with no separate approval prompt, downloads Venice's image/edit/video catalogs (`GET /models?type=image`, `type=inpaint`, `type=video`) with a 5-minute in-memory cache, downloads completed private video outputs from pre-signed `download_url` links without sending `VENICE_API_KEY` (then revokes them via `DELETE`), validates local edit source paths against Hermes's file-safety guard, and writes generated outputs to `$HERMES_HOME/cache/generated/images/` and `$HERMES_HOME/cache/generated/videos/`.

@@ -182,6 +182,7 @@ def test_profile_registers_on_import_and_via_entry_point(plugin) -> None:
     assert module.venice.name == "venice"
     assert module.venice.base_url == "https://api.venice.ai/api/v1"
     assert "api.venice.ai" in module.venice.aliases
+    assert module.venice.strict_client is True
 
     module.register(object())
     assert plugin.registered == [module.venice, module.venice]
@@ -942,5 +943,6 @@ def test_compatibility_installer_copies_only_the_plugin(
     assert sorted(path.name for path in destination.iterdir()) == [
         "README.md",
         "__init__.py",
+        "_e2ee.py",
         "plugin.yaml",
     ]
